@@ -1,0 +1,6 @@
+# Normalize line endings for all text files
+* text=auto
+
+# Windows batch files must keep CRLF or cmd.exe can misparse them
+*.bat text eol=crlf
+*.cmd text eol=crlf
