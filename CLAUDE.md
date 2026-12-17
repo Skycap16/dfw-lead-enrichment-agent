@@ -9,7 +9,7 @@ DFW Lead Enrichment Agent: a standalone Python automation tool for Windows, publ
 
 ## 2. AI SDK Rule
 - Use the official `google-genai` SDK only: `from google import genai`.
-- Target model: `gemini-2.5-flash`.
+- Target model: `gemini-3.5-flash` (default in `agent.py`; override with `GEMINI_MODEL` in `.env`). `gemini-2.5-flash` returns 404 "no longer available to new users" for new API keys.
 - Always request Structured JSON output via `response_schema` (with `response_mime_type="application/json"`).
 - **Never** use the deprecated `google-generativeai` package (`import google.generativeai`).
 

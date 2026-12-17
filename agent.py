@@ -38,10 +38,13 @@ OUTPUT_DIR = BASE_DIR / "output"
 ENRICHED_CSV_PATH = OUTPUT_DIR / "enriched_leads.csv"
 BATCH_JSON_PATH = OUTPUT_DIR / "new_clients_batch.json"
 
-MODEL_NAME = "gemini-2.5-flash"
+# gemini-2.5-flash returns 404 "no longer available to new users" for new API keys.
+# Override without code changes by adding GEMINI_MODEL=<model> to .env.
+DEFAULT_MODEL_NAME = "gemini-3.5-flash"
 PLACEHOLDER_KEY = "your_google_ai_studio_api_key_here"
 SECONDS_BETWEEN_GEMINI_CALLS = 3
 RATE_LIMIT_BACKOFF_SECONDS = 30
+RETRYABLE_STATUS_CODES = {429, 500, 503}  # rate limit / transient server overload
 
 HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
@@ -171,8 +174,12 @@ INSTRUCTIONS:
 """
 
 
+def get_model_name() -> str:
+    return (os.getenv("GEMINI_MODEL") or "").strip() or DEFAULT_MODEL_NAME
+
+
 def call_gemini(client: genai.Client, prompt: str) -> LeadAssessment:
-    """Call Gemini with structured output; retry once on rate limiting."""
+    """Call Gemini with structured output; retry once on rate limits or overload."""
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
         response_schema=LeadAssessment,
@@ -180,17 +187,25 @@ def call_gemini(client: genai.Client, prompt: str) -> LeadAssessment:
     )
     for attempt in (1, 2):
         try:
-            response = client.models.generate_content(model=MODEL_NAME, contents=prompt, config=config)
+            response = client.models.generate_content(model=get_model_name(), contents=prompt, config=config)
             if response.parsed is not None:
                 return response.parsed
             return LeadAssessment.model_validate_json(response.text)
         except genai_errors.APIError as exc:
-            if exc.code == 429 and attempt == 1:
-                print(f"         Rate limited by Gemini - waiting {RATE_LIMIT_BACKOFF_SECONDS}s and retrying...")
+            if exc.code in RETRYABLE_STATUS_CODES and attempt == 1:
+                print(f"         Gemini busy ({exc.code}) - waiting {RATE_LIMIT_BACKOFF_SECONDS}s and retrying...")
                 time.sleep(RATE_LIMIT_BACKOFF_SECONDS)
                 continue
             raise
     raise RuntimeError("Gemini call failed after retry")
+
+
+def short_error(exc: Exception) -> str:
+    """One-line, human-readable error reason (no raw JSON dumps)."""
+    if isinstance(exc, genai_errors.APIError):
+        message = (getattr(exc, "message", None) or str(exc)).strip()
+        return f"{exc.code} {getattr(exc, 'status', '') or ''}: {message}".replace("  ", " ")
+    return f"{type(exc).__name__}: {exc}"
 
 
 def word_count(text: str) -> int:
@@ -230,7 +245,7 @@ def enrich_with_gemini(client: genai.Client, vertical: dict, scraped: dict, lead
     try:
         result = call_gemini(client, build_prompt(vertical, scraped))
     except Exception as exc:  # network/API/parse errors must not stop the batch
-        lead["qualification_reason"] = f"AI error: {type(exc).__name__}: {exc}"
+        lead["qualification_reason"] = f"AI error: {short_error(exc)}"
         lead["outcome"] = "error"
         return lead
 
@@ -336,7 +351,7 @@ def main() -> None:
     client = genai.Client(api_key=api_key)
 
     print(f"Vertical: {vertical.get('displayName', vertical_key)} ({vertical.get('targetRegion', '')})")
-    print(f"Model:    {MODEL_NAME}")
+    print(f"Model:    {get_model_name()}")
     print(f"Leads:    {len(prospects)}")
     print()
 
@@ -365,6 +380,8 @@ def main() -> None:
         lead = enrich_with_gemini(client, vertical, scraped, lead)
         gemini_calls += 1
         print(f"         -> {lead['outcome'].upper()} (fit score {lead['fit_score']})")
+        if lead["outcome"] == "error":
+            print(f"            Reason: {lead['qualification_reason'][:300]}")
         leads.append(lead)
 
     leads.sort(key=lambda l: l["fit_score"], reverse=True)
