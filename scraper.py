@@ -12,7 +12,7 @@ import json
 import re
 from collections import Counter
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -51,9 +51,47 @@ PHONE_RE = re.compile(
 )
 
 HEX_COLOR_RE = re.compile(r"#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b")
-CSS_VAR_COLOR_RE = re.compile(
-    r"--[\w-]+\s*:\s*(#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3}))\b"
+CSS_VAR_DECL_RE = re.compile(r"(--[\w-]+)\s*:\s*([^;}]*)")
+
+# --- Brand color heuristics -------------------------------------------------
+# CSS variables injected by site builders / frameworks rather than the business.
+PLATFORM_VAR_PREFIXES = ("--wp-", "--wp--", "--wix", "--bs-", "--e-a-", "--oxy")
+# Inline <style id="..."> blocks emitted by WordPress core (preset palettes, gradients).
+PLATFORM_STYLE_ID_RE = re.compile(r"^(global-styles|wp-|classic-theme|core-block)", re.IGNORECASE)
+# A color must be used at least this much (weighted) to count; single stray uses are noise.
+MIN_COLOR_SCORE = 2
+# Variable names that usually hold the site's real brand palette
+# (e.g. Elementor global colors, theme "--color-accent", "--brand-primary").
+BRAND_VAR_HINT_RE = re.compile(r"primary|secondary|accent|brand|e-global-color", re.IGNORECASE)
+# Variable names for neutral UI tones, never the brand (e.g. --color-gray-200).
+NEUTRAL_VAR_RE = re.compile(r"gr[ae]y|neutral|muted|shadow|border|overlay", re.IGNORECASE)
+# Default colors shipped by WordPress, Wix, Elementor, Bootstrap, and common themes.
+PLATFORM_DEFAULT_COLORS = frozenset({
+    # WordPress core preset palette, admin theme, block editor, default button
+    "#ABB8C3", "#F78DA7", "#CF2E2E", "#FF6900", "#FCB900", "#7BDCB5", "#00D084",
+    "#8ED1FC", "#0693E3", "#9B51E0", "#007CBA", "#006BA1", "#005A87", "#2271B1",
+    "#135E96", "#3858E9", "#7A00DF", "#32373C", "#1E1E1E", "#CC1818", "#F0B849",
+    # Wix editor / UI blues
+    "#116DFF", "#3899EC", "#0F62E6", "#4EB7F5",
+    # Oxygen builder navigation default, browser default link blue
+    "#4831B0", "#0000FF",
+    # Elementor default globals, Hello Elementor link pink
+    "#6EC1E4", "#54595F", "#7A7A7A", "#61CE70", "#CC3366", "#333366",
+    # Bootstrap defaults
+    "#007BFF", "#0D6EFD", "#6C757D", "#28A745", "#198754", "#DC3545", "#FFC107",
+    "#17A2B8", "#0DCAF0",
+})
+# Stylesheets that never contain the business's own colors.
+SKIP_STYLESHEET_PARTS = (
+    "/wp-includes/", "/wp-admin/", "/wp-content/plugins/", "/mu-plugins/",
+    "/elementor/css/custom-", "font-awesome", "fontawesome", "fonts.googleapis",
+    "bootstrap", "animate",
 )
+SITE_CSS_FILE_RE = re.compile(r"/uploads/.*(post-\d+|universal|global|kit|/\d+)\.css", re.IGNORECASE)
+MAX_STYLESHEETS = 3
+STYLESHEET_TIMEOUT_SECONDS = 5
+MAX_STYLESHEET_CHARS = 400_000
+SIMILAR_COLOR_DISTANCE = 48  # RGB distance under which two shades count as one color
 
 NON_VISIBLE_TAGS = ("script", "style", "noscript", "svg", "template", "iframe", "head")
 
@@ -143,22 +181,93 @@ def _extract_phones(soup: BeautifulSoup, visible_text: str) -> list[str]:
     return unique
 
 
+def _hex_to_rgb(color: str) -> tuple[int, int, int]:
+    h = color.lstrip("#")
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
 def _normalize_hex(color: str) -> str | None:
-    """Return #RRGGBB uppercase, or None for grayscale (incl. white/black)."""
+    """Return #RRGGBB uppercase, or None if it is unlikely to be a brand color.
+
+    Rejects near-grays (incl. white/black), near-white/near-black tints, and
+    known platform default colors (WordPress, Wix, Elementor, Bootstrap).
+    """
     h = color.lstrip("#")
     if len(h) == 3:
         h = "".join(c * 2 for c in h)
     elif len(h) == 8:
         h = h[:6]  # drop alpha channel
     h = h.upper()
-    if h[0:2] == h[2:4] == h[4:6]:
-        # Grayscale tones (#FFFFFF, #000000, #333333, ...) are rarely brand colors.
+    hex_color = f"#{h}"
+    if hex_color in PLATFORM_DEFAULT_COLORS:
         return None
-    return f"#{h}"
+
+    r, g, b = (v / 255 for v in _hex_to_rgb(hex_color))
+    hi, lo = max(r, g, b), min(r, g, b)
+    lightness = (hi + lo) / 2
+    if lightness < 0.06 or lightness > 0.94:
+        return None
+    saturation = (hi - lo) / (1 - abs(2 * lightness - 1))
+    if saturation < 0.18:
+        return None  # grays and washed-out neutrals are rarely brand colors
+    return hex_color
 
 
-def _extract_brand_colors(soup: BeautifulSoup) -> list[str]:
-    """Rank likely brand colors: theme-color > CSS variables > inline/style usage."""
+def _same_site(url: str, page_url: str) -> bool:
+    def host(u: str) -> str:
+        return urlparse(u).netloc.lower().removeprefix("www.")
+    return host(url) == host(page_url)
+
+
+def _pick_site_stylesheets(soup: BeautifulSoup, page_url: str) -> list[str]:
+    """Choose a few same-site stylesheets most likely to hold the brand palette."""
+    ranked: list[tuple[int, int, str]] = []
+    for i, link in enumerate(soup.find_all("link", href=True)):
+        rel = [r.lower() for r in (link.get("rel") or [])]
+        if "stylesheet" not in rel:
+            continue
+        url = urljoin(page_url, link["href"])
+        lower = url.lower()
+        if not _same_site(url, page_url) or any(part in lower for part in SKIP_STYLESHEET_PARTS):
+            continue
+        if SITE_CSS_FILE_RE.search(lower):
+            rank = 0  # page-builder output: Elementor post/kit CSS, Oxygen universal.css
+        elif "/wp-content/uploads/" in lower or "/wp-content/themes/" in lower:
+            rank = 1
+        else:
+            rank = 2
+        ranked.append((rank, i, url))
+    ranked.sort()
+    return [url for _, _, url in ranked[:MAX_STYLESHEETS]]
+
+
+def _fetch_site_stylesheets(soup: BeautifulSoup, page_url: str) -> list[str]:
+    """Download up to MAX_STYLESHEETS site stylesheets; failures are skipped."""
+    css: list[str] = []
+    for url in _pick_site_stylesheets(soup, page_url):
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=STYLESHEET_TIMEOUT_SECONDS)
+            if resp.ok:
+                css.append(resp.text[:MAX_STYLESHEET_CHARS])
+        except requests.exceptions.RequestException:
+            continue
+    return css
+
+
+def _color_distance(a: str, b: str) -> float:
+    return sum((x - y) ** 2 for x, y in zip(_hex_to_rgb(a), _hex_to_rgb(b))) ** 0.5
+
+
+def _extract_brand_colors(soup: BeautifulSoup, extra_css: list[str] | None = None) -> list[str]:
+    """Rank likely brand colors.
+
+    Weights: theme-color meta (100) > brand-named CSS variables such as
+    --e-global-color-primary or --color-accent (20) > other non-platform CSS
+    variables (5) > any other hex usage (1). Platform variables (--wp-*,
+    --wix*, --bs-*, --oxy*), WordPress core inline styles, and platform default
+    colors are ignored; colors scoring under MIN_COLOR_SCORE are dropped; and
+    near-identical shades (e.g. --accent / --accent-darker) collapse into one.
+    """
     scores: Counter[str] = Counter()
 
     for meta in soup.find_all("meta", attrs={"name": re.compile(r"^theme-color$", re.I)}):
@@ -167,20 +276,38 @@ def _extract_brand_colors(soup: BeautifulSoup) -> list[str]:
             if color:
                 scores[color] += 100
 
-    css_chunks = [tag.get_text() for tag in soup.find_all("style")]
+    css_chunks = [
+        tag.get_text() for tag in soup.find_all("style")
+        if not PLATFORM_STYLE_ID_RE.match(tag.get("id") or "")
+    ]
     css_chunks += [tag.get("style", "") for tag in soup.find_all(style=True)]
+    css_chunks += list(extra_css or [])
 
     for chunk in css_chunks:
-        for match in CSS_VAR_COLOR_RE.findall(chunk):
-            color = _normalize_hex(match)
-            if color:
-                scores[color] += 5
-        for match in HEX_COLOR_RE.findall(chunk):
-            color = _normalize_hex(match)
+        for m in CSS_VAR_DECL_RE.finditer(chunk):
+            name, value = m.group(1).lower(), m.group(2).strip()
+            if name.startswith(PLATFORM_VAR_PREFIXES) or NEUTRAL_VAR_RE.search(name):
+                continue  # ignore the whole value, including gradients
+            if HEX_COLOR_RE.fullmatch(value):
+                color = _normalize_hex(value)
+                if color:
+                    scores[color] += 20 if BRAND_VAR_HINT_RE.search(name) else 5
+        # Variable values were scored (or ignored) above; blank them before counting raw uses.
+        without_vars = CSS_VAR_DECL_RE.sub(lambda m: m.group(1) + ":", chunk)
+        for m in HEX_COLOR_RE.finditer(without_vars):
+            color = _normalize_hex(m.group(0))
             if color:
                 scores[color] += 1
 
-    return [color for color, _ in scores.most_common(MAX_BRAND_COLORS)]
+    picked: list[str] = []
+    for color, score in scores.most_common():
+        if score < MIN_COLOR_SCORE:
+            break
+        if all(_color_distance(color, p) >= SIMILAR_COLOR_DISTANCE for p in picked):
+            picked.append(color)
+        if len(picked) == MAX_BRAND_COLORS:
+            break
+    return picked
 
 
 def _visible_text(soup: BeautifulSoup) -> str:
@@ -271,7 +398,9 @@ def scrape_prospect(company_name: str, city: str, website_url: str, config: dict
     result["meta_description"] = (meta_desc.get("content", "") if meta_desc else "").strip()
 
     # Colors and emails read the full document before non-visible tags are removed.
-    result["brand_hex_colors"] = _extract_brand_colors(soup)
+    result["brand_hex_colors"] = _extract_brand_colors(
+        soup, _fetch_site_stylesheets(soup, response.url)
+    )
     result["emails"] = _extract_emails(soup, raw_html)
 
     visible_text = _visible_text(soup)
