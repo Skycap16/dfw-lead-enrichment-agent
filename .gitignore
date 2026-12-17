@@ -1,0 +1,20 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Local lead data / generated outputs (never push private prospect lists)
+output/*.csv
+output/*.json
+prospects.csv
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
