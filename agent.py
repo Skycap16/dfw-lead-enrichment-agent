@@ -154,8 +154,8 @@ SCRAPED HOMEPAGE TEXT (truncated):
 
 INSTRUCTIONS:
 1. Decide "qualified": true only if this is a local contractor in the target region that matches the ideal customer profile.
-   - Disqualifier matches are simple substring hits and can be false positives (e.g. a keyword inside an unrelated word).
-     Disqualify only if the text shows they really already offer an instant online estimate/quote tool.
+   - Disqualifier matches are whole-word keyword hits in the page HTML/text. A hit can still be incidental
+     (e.g. a blog post mentioning a competitor). Disqualify only if they really already offer an instant online estimate/quote tool.
    - Disqualify national franchises/lead-gen directories, out-of-region companies, or unrelated businesses.
 2. "fit_score": integer 1-10 (10 = perfect fit). Unqualified leads should score 1-4.
 3. "qualification_reason": 1-2 plain sentences citing specific evidence from the page.

@@ -191,9 +191,20 @@ def _visible_text(soup: BeautifulSoup) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _keyword_pattern(keyword: str) -> re.Pattern[str]:
+    """Whole-word, case-insensitive pattern for a keyword or phrase.
+
+    "roofr" matches "Roofr" or "app.roofr.com" but not "roofrepair";
+    spaces inside a phrase match any run of whitespace.
+    """
+    parts = [re.escape(p) for p in keyword.strip().split()]
+    body = r"\s+".join(parts)
+    return re.compile(rf"(?<![a-z0-9]){body}(?![a-z0-9])", re.IGNORECASE)
+
+
 def _find_disqualifiers(keywords: list[str], raw_html: str, visible_text: str) -> list[str]:
-    haystack = (raw_html + " " + visible_text).lower()
-    return [kw for kw in keywords if kw.lower() in haystack]
+    haystack = raw_html + " " + visible_text
+    return [kw for kw in keywords if kw.strip() and _keyword_pattern(kw).search(haystack)]
 
 
 # ---------------------------------------------------------------------------
