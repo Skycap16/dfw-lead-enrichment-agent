@@ -1,0 +1,61 @@
+{
+  "activeVertical": "dfw_roofing",
+  "verticals": {
+    "dfw_roofing": {
+      "displayName": "DFW Residential Roofing",
+      "targetRegion": "Dallas-Fort Worth, TX",
+      "serviceKeywords": [
+        "roof replacement",
+        "hail damage",
+        "storm restoration",
+        "shingle",
+        "metal roof",
+        "insurance claim",
+        "free inspection"
+      ],
+      "disqualifierKeywords": [
+        "roofle",
+        "roofr",
+        "instant roof quote",
+        "get instant roof price",
+        "roofsnap",
+        "hover.to"
+      ],
+      "idealCustomerProfile": "Local DFW roofing contractor without an existing instant online roof calculator, focusing on residential hail restoration or roof replacement.",
+      "pitchAngle": "Offer a free interactive instant roof-estimate calculator branded to their company colors to capture DFW homeowners before they call 3 competitors.",
+      "emailWordLimit": 85,
+      "demoOutputTemplate": {
+        "primaryColor": "#1E3A8A",
+        "accentColor": "#F59E0B",
+        "defaultRatePerSqFt": 5.25,
+        "ctaText": "Get Your Instant Roof Estimate"
+      }
+    },
+    "dfw_foundation": {
+      "displayName": "DFW Foundation Repair",
+      "targetRegion": "Dallas-Fort Worth, TX",
+      "serviceKeywords": [
+        "foundation repair",
+        "pier and beam",
+        "slab foundation",
+        "pressed concrete pilings",
+        "steel piers",
+        "drainage correction",
+        "free foundation evaluation"
+      ],
+      "disqualifierKeywords": [
+        "instant foundation quote",
+        "online pier calculator"
+      ],
+      "idealCustomerProfile": "Independent DFW foundation repair contractor with no instant online repair estimator.",
+      "pitchAngle": "Offer a custom-branded interactive foundation repair cost estimator to turn hesitant DFW homeowners into qualified inspection leads.",
+      "emailWordLimit": 85,
+      "demoOutputTemplate": {
+        "primaryColor": "#0F172A",
+        "accentColor": "#EA580C",
+        "defaultRatePerSqFt": 0.0,
+        "ctaText": "Estimate Your Foundation Repair"
+      }
+    }
+  }
+}
