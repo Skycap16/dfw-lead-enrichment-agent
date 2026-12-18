@@ -1,7 +1,8 @@
 """DFW Lead Enrichment Agent.
 
-Reads prospects.csv, scrapes each website (scraper.py), asks Gemini 2.5 Flash
-for a structured qualification + cold email, and writes:
+Reads prospects.csv, scrapes each website (scraper.py), asks Gemini for a
+structured qualification + cold email, runs anti-fluff quality checks
+(plus an optional second-pass Gemini "QA judge"), and writes:
   - output/enriched_leads.csv      (all leads, sorted by fit_score)
   - output/new_clients_batch.json  (qualified leads, calculator-ready config)
 
@@ -28,6 +29,7 @@ from scraper import (
     EXAMPLE_PROSPECTS_PATH,
     PROSPECTS_PATH,
     get_active_vertical,
+    keyword_pattern,
     load_config,
     load_prospects,
     scrape_prospect,
@@ -46,17 +48,30 @@ SECONDS_BETWEEN_GEMINI_CALLS = 3
 RATE_LIMIT_BACKOFF_SECONDS = 30
 RETRYABLE_STATUS_CODES = {429, 500, 503}  # rate limit / transient server overload
 
+THIN_CONTENT_REASON = "Thin or parked webpage content"
+
+# Generic filler that makes cold email read as mass-produced. Matched as whole words/phrases.
+BANNED_PHRASES = (
+    "innovative solutions", "impressed by your website", "came across your website",
+    "hope this email finds you well", "hope this finds you well", "i hope you're doing well",
+    "take your business to the next level", "next level", "cutting-edge", "cutting edge",
+    "game-changer", "game changer", "revolutionize", "leverage", "synergy", "synergies",
+    "state-of-the-art", "best-in-class", "world-class", "seamless", "seamlessly",
+    "unlock", "skyrocket", "supercharge", "in today's digital", "digital landscape",
+    "touch base", "circle back", "win-win",
+)
+
 HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 CSV_COLUMNS = [
     "company_name", "city", "website_url", "qualified", "fit_score",
     "emails", "phones", "primary_hex", "accent_hex", "qualification_reason",
-    "cold_email_subject", "cold_email_body",
+    "cold_email_subject", "cold_email_body", "qa_status", "qa_note", "lead_status",
 ]
 
 
 class LeadAssessment(BaseModel):
-    """Structured output schema Gemini must return."""
+    """Structured output schema for the main qualification + email call."""
 
     qualified: bool = Field(description="True only if the company matches the ideal customer profile.")
     fit_score: int = Field(description="Fit score from 1 (poor fit) to 10 (perfect fit).")
@@ -65,6 +80,16 @@ class LeadAssessment(BaseModel):
     recommended_accent_hex: str = Field(description="Accent color as #RRGGBB.")
     cold_email_subject: str = Field(description="Short, specific subject line. No clickbait.")
     cold_email_body: str = Field(description="Plain-text cold email body under the word limit.")
+    grounding_detail: str = Field(
+        description="The exact concrete detail (copied verbatim from the scraped text) that the email references."
+    )
+
+
+class QaVerdict(BaseModel):
+    """Structured output schema for the optional second-pass QA judge."""
+
+    qa_status: str = Field(description='Exactly "PASS" or "REVIEW".')
+    qa_note: str = Field(description="One short sentence: what is grounded, or exactly what needs fixing.")
 
 
 # ---------------------------------------------------------------------------
@@ -93,7 +118,8 @@ def load_api_key() -> str:
     return key
 
 
-def load_vertical() -> tuple[str, dict]:
+def load_vertical() -> tuple[str, dict, dict]:
+    """Return (active vertical key, vertical profile, full config)."""
     try:
         config = load_config()
     except FileNotFoundError:
@@ -104,7 +130,7 @@ def load_vertical() -> tuple[str, dict]:
         vertical = get_active_vertical(config)
     except KeyError as exc:
         fail(str(exc).strip("'\""))
-    return config.get("activeVertical", ""), vertical
+    return config.get("activeVertical", ""), vertical, config
 
 
 def load_prospect_rows() -> list[dict]:
@@ -123,7 +149,7 @@ def load_prospect_rows() -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# Gemini
+# Prompts
 # ---------------------------------------------------------------------------
 
 def build_prompt(vertical: dict, scraped: dict) -> str:
@@ -138,6 +164,7 @@ def build_prompt(vertical: dict, scraped: dict) -> str:
         "brand_hex_colors_found": scraped["brand_hex_colors"],
         "disqualifier_keyword_matches": scraped["disqualifier_matches"],
     }
+    banned = ", ".join(f'"{p}"' for p in BANNED_PHRASES)
     return f"""You are a B2B lead qualification analyst for the "{vertical.get('displayName')}" vertical in {vertical.get('targetRegion')}.
 
 IDEAL CUSTOMER PROFILE:
@@ -166,31 +193,87 @@ INSTRUCTIONS:
    Otherwise use the defaults: primary {template.get('primaryColor', '#1E3A8A')}, accent {template.get('accentColor', '#F59E0B')}.
    Both must be exactly #RRGGBB format.
 5. Cold email (write it even if unqualified):
+   - GROUNDING (mandatory): the email must reference at least one concrete detail that appears in the SCRAPED HOMEPAGE TEXT,
+     page title, or meta description: a city or service area they name, a specific service (e.g. hail damage repair),
+     a certification (e.g. GAF, HAAG, Owens Corning Preferred), a material (e.g. metal, tile, impact-resistant shingles),
+     or years in business. Never invent or assume details that are not in the scraped text.
+   - Copy that detail verbatim into "grounding_detail" (a short phrase, exactly as written on their page).
    - "cold_email_body" MUST be under {word_limit} words. Plain text, no markdown, no placeholders like [Name].
-   - Reference 1-2 specific services, cities, or details from their page so it is clearly personalized.
-   - Use the pitch angle. Plain, friendly, direct language. No buzzwords (no "leverage", "synergy", "game-changer", "revolutionize", "cutting-edge").
+   - Use the pitch angle. Plain, friendly, direct language, like one local business owner writing to another.
+   - NEVER use these generic filler phrases: {banned}.
+     Do not compliment their website in general terms; refer to what is actually on it instead.
    - End with one low-pressure question as the call to action. Sign off simply, without a name.
    - "cold_email_subject": under 8 words, specific to the company.
 """
+
+
+def build_qa_prompt(vertical: dict, scraped: dict, lead: dict) -> str:
+    word_limit = vertical.get("emailWordLimit", 85)
+    return f"""You are a strict quality auditor for B2B cold emails. Decide whether this email is safe to send.
+
+SCRAPED SOURCE (the ONLY facts the email may rely on about the recipient):
+Company: {scraped['company_name']}
+Page title: {scraped['page_title']}
+Meta description: {scraped['meta_description']}
+Homepage text:
+\"\"\"{scraped['clean_text_snippet']}\"\"\"
+
+OUR OFFER (claims about our own product are allowed): {vertical.get('pitchAngle')}
+
+EMAIL TO AUDIT:
+Subject: {lead['cold_email_subject']}
+Body:
+\"\"\"{lead['cold_email_body']}\"\"\"
+
+Return "PASS" only if ALL of these are true:
+1. Every statement about the recipient company (services, cities, certifications, materials, history, reviews) is supported by the scraped source.
+2. It references at least one concrete detail from the scraped source.
+3. It contains zero generic filler or flattery (e.g. "innovative solutions", "impressed by your website", "next level", "leverage").
+4. It is under {word_limit} words, plain text, and has no placeholders like [Name].
+Otherwise return "REVIEW".
+
+"qa_note": one short sentence. For PASS, name the grounded detail. For REVIEW, quote the exact problem phrase and why.
+"""
+
+
+# ---------------------------------------------------------------------------
+# Gemini
+# ---------------------------------------------------------------------------
+
+class Pacer:
+    """Keeps at least `seconds` between Gemini calls (free-tier RPM limits)."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+        self.last = 0.0
+
+    def wait(self) -> None:
+        if self.last:
+            remaining = self.seconds - (time.monotonic() - self.last)
+            if remaining > 0:
+                time.sleep(remaining)
+        self.last = time.monotonic()
 
 
 def get_model_name() -> str:
     return (os.getenv("GEMINI_MODEL") or "").strip() or DEFAULT_MODEL_NAME
 
 
-def call_gemini(client: genai.Client, prompt: str) -> LeadAssessment:
-    """Call Gemini with structured output; retry once on rate limits or overload."""
+def call_structured(client: genai.Client, pacer: Pacer, prompt: str, schema: type[BaseModel],
+                    temperature: float) -> BaseModel:
+    """Call Gemini with a Pydantic response_schema; retry once on rate limits or overload."""
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
-        response_schema=LeadAssessment,
-        temperature=0.4,
+        response_schema=schema,
+        temperature=temperature,
     )
     for attempt in (1, 2):
+        pacer.wait()
         try:
             response = client.models.generate_content(model=get_model_name(), contents=prompt, config=config)
-            if response.parsed is not None:
+            if isinstance(response.parsed, schema):
                 return response.parsed
-            return LeadAssessment.model_validate_json(response.text)
+            return schema.model_validate_json(response.text)
         except genai_errors.APIError as exc:
             if exc.code in RETRYABLE_STATUS_CODES and attempt == 1:
                 print(f"         Gemini busy ({exc.code}) - waiting {RATE_LIMIT_BACKOFF_SECONDS}s and retrying...")
@@ -208,6 +291,10 @@ def short_error(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+# ---------------------------------------------------------------------------
+# Quality checks
+# ---------------------------------------------------------------------------
+
 def word_count(text: str) -> int:
     return len(text.split())
 
@@ -215,6 +302,41 @@ def word_count(text: str) -> int:
 def safe_hex(value: str, fallback: str) -> str:
     value = (value or "").strip()
     return value.upper() if HEX_RE.match(value) else fallback.upper()
+
+
+def _normalize_for_match(text: str) -> str:
+    text = text.lower().replace("’", "'").replace("‘", "'").replace("–", "-").replace("—", "-")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def find_banned_phrases(text: str) -> list[str]:
+    return [p for p in BANNED_PHRASES if keyword_pattern(p).search(text)]
+
+
+def local_quality_issues(scraped: dict, lead: dict, grounding_detail: str, word_limit: int) -> list[str]:
+    """Deterministic anti-fluff checks that run on every drafted email (no API cost)."""
+    issues: list[str] = []
+    email_text = f"{lead['cold_email_subject']} {lead['cold_email_body']}"
+
+    banned = find_banned_phrases(email_text)
+    if banned:
+        issues.append("Generic filler: " + ", ".join(f'"{b}"' for b in banned))
+
+    words = word_count(lead["cold_email_body"])
+    if words >= word_limit:
+        issues.append(f"{words} words (limit {word_limit})")
+
+    detail = _normalize_for_match(grounding_detail).strip(" .,:;!\"'")
+    source = _normalize_for_match(
+        f"{scraped['page_title']} {scraped['meta_description']} {scraped['clean_text_snippet']}"
+    )
+    if not detail:
+        issues.append("No concrete page detail cited")
+    elif detail not in source:
+        issues.append(f'Cited detail "{grounding_detail.strip()}" not found on their page')
+    elif detail not in _normalize_for_match(email_text):
+        issues.append(f'Cited detail "{grounding_detail.strip()}" not used in the email')
+    return issues
 
 
 # ---------------------------------------------------------------------------
@@ -235,23 +357,22 @@ def base_lead(scraped: dict, template: dict) -> dict:
         "qualification_reason": "",
         "cold_email_subject": "",
         "cold_email_body": "",
+        "qa_status": "",
+        "qa_note": "",
         "outcome": "disqualified",
     }
 
 
-def enrich_with_gemini(client: genai.Client, vertical: dict, scraped: dict, lead: dict) -> dict:
+def enrich_with_gemini(client: genai.Client, pacer: Pacer, vertical: dict, scraped: dict,
+                       lead: dict) -> tuple[dict, str]:
+    """Run the main structured call. Returns (lead, grounding_detail)."""
     template = vertical.get("demoOutputTemplate", {})
-    word_limit = int(vertical.get("emailWordLimit", 85))
     try:
-        result = call_gemini(client, build_prompt(vertical, scraped))
+        result = call_structured(client, pacer, build_prompt(vertical, scraped), LeadAssessment, 0.4)
     except Exception as exc:  # network/API/parse errors must not stop the batch
         lead["qualification_reason"] = f"AI error: {short_error(exc)}"
         lead["outcome"] = "error"
-        return lead
-
-    words = word_count(result.cold_email_body)
-    if words >= word_limit:
-        print(f"         Note: email is {words} words (limit {word_limit}); review before sending.")
+        return lead, ""
 
     lead.update(
         qualified=bool(result.qualified),
@@ -263,6 +384,39 @@ def enrich_with_gemini(client: genai.Client, vertical: dict, scraped: dict, lead
         cold_email_body=result.cold_email_body.strip(),
         outcome="qualified" if result.qualified else "disqualified",
     )
+    return lead, result.grounding_detail or ""
+
+
+def run_quality_gate(client: genai.Client, pacer: Pacer, vertical: dict, scraped: dict, lead: dict,
+                     grounding_detail: str, use_judge: bool) -> dict:
+    """Set qa_status / qa_note from local checks and (optionally) the Gemini QA judge.
+
+    - Local checks run on every drafted email; any issue -> REVIEW.
+    - The QA judge runs only for qualified leads (the emails you would send).
+    - With the judge off and no local issues, qa_status stays empty (not audited).
+    """
+    word_limit = int(vertical.get("emailWordLimit", 85))
+    issues = local_quality_issues(scraped, lead, grounding_detail, word_limit)
+
+    judge_status, judge_note = "", ""
+    if use_judge and lead["qualified"]:
+        print("         QA judge: checking grounding...")
+        try:
+            verdict = call_structured(client, pacer, build_qa_prompt(vertical, scraped, lead), QaVerdict, 0.0)
+            judge_status = "PASS" if verdict.qa_status.strip().upper() == "PASS" else "REVIEW"
+            judge_note = verdict.qa_note.strip()
+        except Exception as exc:
+            judge_status, judge_note = "REVIEW", f"QA judge error: {short_error(exc)}"
+
+    if issues:
+        lead["qa_status"] = "REVIEW"
+        notes = issues + ([judge_note] if judge_note and judge_status == "REVIEW" else [])
+        lead["qa_note"] = "; ".join(notes)
+    elif judge_status:
+        lead["qa_status"] = judge_status
+        lead["qa_note"] = judge_note
+    else:
+        lead["qa_note"] = f'Local checks passed (cites "{grounding_detail.strip()}")' if grounding_detail else ""
     return lead
 
 
@@ -283,6 +437,7 @@ def write_enriched_csv(leads: list[dict]) -> None:
             row = dict(lead)
             row["emails"] = "; ".join(lead["emails"])
             row["phones"] = "; ".join(lead["phones"])
+            row["lead_status"] = lead["outcome"]
             writer.writerow(row)
 
 
@@ -314,25 +469,29 @@ def write_batch_json(leads: list[dict], vertical: dict) -> int:
 
 
 def print_summary(leads: list[dict], vertical_name: str) -> None:
-    counts = {"qualified": 0, "disqualified": 0, "unreachable": 0, "error": 0}
+    counts = {"qualified": 0, "disqualified": 0, "thin_content": 0, "unreachable": 0, "error": 0}
     for lead in leads:
         counts[lead["outcome"]] += 1
+    qa_review = sum(1 for lead in leads if lead["qa_status"] == "REVIEW")
 
     print()
     print("=" * 64)
     print(f"  RESULTS - {vertical_name}")
     print("=" * 64)
-    print(f"  {'Company':<34}{'Score':>6}   Result")
+    print(f"  {'Company':<32}{'Score':>6}   {'Result':<13}QA")
     print("  " + "-" * 60)
     for lead in leads:
-        print(f"  {lead['company_name'][:33]:<34}{lead['fit_score']:>6}   {lead['outcome'].upper()}")
+        print(f"  {lead['company_name'][:31]:<32}{lead['fit_score']:>6}   "
+              f"{lead['outcome'].upper():<13}{lead['qa_status'] or '-'}")
     print("  " + "-" * 60)
     print(f"  Total processed:     {len(leads)}")
     print(f"  Qualified:           {counts['qualified']}")
     print(f"  Disqualified:        {counts['disqualified']}")
+    print(f"  Thin / parked:       {counts['thin_content']}")
     print(f"  Unreachable:         {counts['unreachable']}")
     if counts["error"]:
         print(f"  AI errors:           {counts['error']}")
+    print(f"  Emails to review:    {qa_review}")
     print()
     print(f"  Enriched leads CSV:  {ENRICHED_CSV_PATH}")
     print(f"  New clients JSON:    {BATCH_JSON_PATH}")
@@ -345,18 +504,20 @@ def main() -> None:
         sys.stdout.reconfigure(errors="replace")
 
     api_key = load_api_key()
-    vertical_key, vertical = load_vertical()
+    vertical_key, vertical, config = load_vertical()
+    use_judge = bool(config.get("enableQaJudge", False))
     template = vertical.get("demoOutputTemplate", {})
     prospects = load_prospect_rows()
     client = genai.Client(api_key=api_key)
+    pacer = Pacer(SECONDS_BETWEEN_GEMINI_CALLS)
 
     print(f"Vertical: {vertical.get('displayName', vertical_key)} ({vertical.get('targetRegion', '')})")
     print(f"Model:    {get_model_name()}")
+    print(f"QA judge: {'ON (second Gemini pass for qualified leads)' if use_judge else 'OFF'}")
     print(f"Leads:    {len(prospects)}")
     print()
 
     leads: list[dict] = []
-    gemini_calls = 0
     total = len(prospects)
     for i, row in enumerate(prospects, start=1):
         name = (row.get("company_name") or "").strip() or "(unnamed)"
@@ -374,14 +535,25 @@ def main() -> None:
             leads.append(lead)
             continue
 
-        if gemini_calls:
-            time.sleep(SECONDS_BETWEEN_GEMINI_CALLS)
+        if scraped["status"] == "thin_content":
+            lead["qualification_reason"] = THIN_CONTENT_REASON
+            lead["qa_note"] = scraped["error"] or ""
+            lead["outcome"] = "thin_content"
+            print(f"         Thin content - {scraped['error']}. Skipping AI step.")
+            leads.append(lead)
+            continue
+
         print("         Analyzing with Gemini...")
-        lead = enrich_with_gemini(client, vertical, scraped, lead)
-        gemini_calls += 1
-        print(f"         -> {lead['outcome'].upper()} (fit score {lead['fit_score']})")
+        lead, grounding_detail = enrich_with_gemini(client, pacer, vertical, scraped, lead)
+        if lead["outcome"] != "error":
+            lead = run_quality_gate(client, pacer, vertical, scraped, lead, grounding_detail, use_judge)
+
+        qa = f", QA {lead['qa_status']}" if lead["qa_status"] else ""
+        print(f"         -> {lead['outcome'].upper()} (fit score {lead['fit_score']}{qa})")
         if lead["outcome"] == "error":
             print(f"            Reason: {lead['qualification_reason'][:300]}")
+        elif lead["qa_status"] == "REVIEW":
+            print(f"            QA note: {lead['qa_note'][:300]}")
         leads.append(lead)
 
     leads.sort(key=lambda l: l["fit_score"], reverse=True)

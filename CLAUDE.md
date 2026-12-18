@@ -14,7 +14,8 @@ DFW Lead Enrichment Agent: a standalone Python automation tool for Windows, publ
 - **Never** use the deprecated `google-generativeai` package (`import google.generativeai`).
 
 ## 3. Windows UX
-- Designed for non-terminal Windows users: the entry point is a double-click `run_agent.bat` launcher.
+- Designed for non-terminal Windows users: entry points are double-click launchers, `run_agent.bat` (batch run) and `launch_ui.bat` (local dashboard).
+- `ui.py` uses only the Python standard library, binds to 127.0.0.1, and must render scraped content as text (never innerHTML).
 - The launcher must automatically:
   - create the virtual environment if missing,
   - check/install dependencies from `requirements.txt`,

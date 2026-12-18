@@ -95,6 +95,32 @@ SIMILAR_COLOR_DISTANCE = 48  # RGB distance under which two shades count as one 
 
 NON_VISIBLE_TAGS = ("script", "style", "noscript", "svg", "template", "iframe", "head")
 
+# --- Thin / parked page detection -------------------------------------------
+MIN_VISIBLE_TEXT_CHARS = 150
+THIN_PAGE_SCAN_MAX_CHARS = 1500  # placeholder phrases only count on short pages
+THIN_PAGE_MARKERS = {
+    "CAPTCHA / bot check": (
+        # Not bare "captcha": real contact forms say "protected by reCAPTCHA".
+        "complete the captcha", "solve the captcha", "captcha challenge",
+        "verify you are human", "are you a robot", "checking your browser",
+        "just a moment", "attention required", "enable javascript and cookies",
+        "access denied",
+    ),
+    "Under construction": (
+        "under construction", "coming soon", "launching soon", "site is being built",
+        "maintenance mode", "we'll be back soon", "website is under maintenance",
+    ),
+    "Parked domain": (
+        "domain is for sale", "domain may be for sale", "buy this domain",
+        "this domain is parked", "parked free", "domain for sale",
+    ),
+}
+# Domain-parking services: a hit anywhere in the HTML means the site is parked.
+PARKING_HTML_MARKERS = (
+    "sedoparking.com", "parkingcrew.net", "bodis.com/", "parklogic.com",
+    "dsparking.com", "hugedomains.com/domain_profile", "afternic.com/forsale",
+)
+
 
 # ---------------------------------------------------------------------------
 # Config helpers
@@ -318,7 +344,32 @@ def _visible_text(soup: BeautifulSoup) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _keyword_pattern(keyword: str) -> re.Pattern[str]:
+def detect_thin_content(title: str, visible_text: str, raw_html: str = "") -> str | None:
+    """Return a short reason if the page is too thin to judge, else None.
+
+    Thin = under MIN_VISIBLE_TEXT_CHARS of visible text, a domain-parking page,
+    or a short page that is really a CAPTCHA / bot check / "under construction".
+    Placeholder phrases are only checked on short pages so a real site that
+    mentions "coming soon" in passing is not flagged.
+    """
+    lower_html = raw_html.lower()
+    for marker in PARKING_HTML_MARKERS:
+        if marker in lower_html:
+            return f"Parked domain ({marker})"
+
+    if len(visible_text) < MIN_VISIBLE_TEXT_CHARS:
+        return f"Only {len(visible_text)} characters of visible text"
+
+    if len(visible_text) <= THIN_PAGE_SCAN_MAX_CHARS:
+        haystack = f"{title} {visible_text}".lower()
+        for label, markers in THIN_PAGE_MARKERS.items():
+            for marker in markers:
+                if marker in haystack:
+                    return f'{label} ("{marker}")'
+    return None
+
+
+def keyword_pattern(keyword: str) -> re.Pattern[str]:
     """Whole-word, case-insensitive pattern for a keyword or phrase.
 
     "roofr" matches "Roofr" or "app.roofr.com" but not "roofrepair";
@@ -331,7 +382,7 @@ def _keyword_pattern(keyword: str) -> re.Pattern[str]:
 
 def _find_disqualifiers(keywords: list[str], raw_html: str, visible_text: str) -> list[str]:
     haystack = raw_html + " " + visible_text
-    return [kw for kw in keywords if kw.strip() and _keyword_pattern(kw).search(haystack)]
+    return [kw for kw in keywords if kw.strip() and keyword_pattern(kw).search(haystack)]
 
 
 # ---------------------------------------------------------------------------
@@ -407,7 +458,13 @@ def scrape_prospect(company_name: str, city: str, website_url: str, config: dict
     result["phones"] = _extract_phones(soup, visible_text)
     result["disqualifier_matches"] = _find_disqualifiers(disqualifier_keywords, raw_html, visible_text)
     result["clean_text_snippet"] = visible_text[:MAX_SNIPPET_CHARS]
-    result["status"] = "ok"
+
+    thin_reason = detect_thin_content(result["page_title"], visible_text, raw_html)
+    if thin_reason:
+        result["status"] = "thin_content"
+        result["error"] = thin_reason
+    else:
+        result["status"] = "ok"
     return result
 
 

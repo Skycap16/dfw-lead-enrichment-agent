@@ -1,5 +1,6 @@
 {
   "activeVertical": "dfw_roofing",
+  "enableQaJudge": false,
   "verticals": {
     "dfw_roofing": {
       "displayName": "DFW Residential Roofing",
