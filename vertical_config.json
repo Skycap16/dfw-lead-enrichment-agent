@@ -1,4 +1,5 @@
 {
+  "verifyEmails": false,
   "activeVertical": "dfw_roofing",
   "enableQaJudge": false,
   "verticals": {

@@ -121,6 +121,14 @@ PARKING_HTML_MARKERS = (
     "dsparking.com", "hugedomains.com/domain_profile", "afternic.com/forsale",
 )
 
+# --- Tier-1 email check: DNS MX lookup over HTTPS (free, no extra packages) ---
+DNS_OVER_HTTPS_URL = "https://dns.google/resolve"
+DNS_TIMEOUT_SECONDS = 5
+DNS_STATUS_NOERROR = 0
+DNS_STATUS_NXDOMAIN = 3
+DNS_TYPE_MX = 15
+_MX_CACHE: dict[str, str] = {}  # domain -> result, so each domain is queried once per run
+
 
 # ---------------------------------------------------------------------------
 # Config helpers
@@ -383,6 +391,50 @@ def keyword_pattern(keyword: str) -> re.Pattern[str]:
 def _find_disqualifiers(keywords: list[str], raw_html: str, visible_text: str) -> list[str]:
     haystack = raw_html + " " + visible_text
     return [kw for kw in keywords if kw.strip() and keyword_pattern(kw).search(haystack)]
+
+
+def _lookup_mx(domain: str) -> str:
+    try:
+        resp = requests.get(
+            DNS_OVER_HTTPS_URL,
+            params={"name": domain, "type": "MX"},
+            headers={"Accept": "application/dns-json"},
+            timeout=DNS_TIMEOUT_SECONDS,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except (requests.exceptions.RequestException, ValueError):
+        return "unverified"  # timeout / network problem / bad response
+
+    status = data.get("Status")
+    if status == DNS_STATUS_NXDOMAIN:
+        return "invalid_mx"  # the domain does not exist
+    if status != DNS_STATUS_NOERROR:
+        return "unverified"  # SERVFAIL etc.: the DNS answer is inconclusive
+    # A "null MX" record ("0 .") means the domain explicitly accepts no mail (RFC 7505).
+    hosts = [
+        str(a.get("data", "")).split()[-1].rstrip(".")
+        for a in data.get("Answer") or []
+        if a.get("type") == DNS_TYPE_MX and str(a.get("data", "")).strip()
+    ]
+    return "valid_mx" if any(hosts) else "invalid_mx"
+
+
+def check_email_mx(email: str) -> str:
+    """Tier-1 (free) email check: does the email's domain have mail (MX) servers?
+
+    Uses Google's public DNS-over-HTTPS API through `requests`. Returns
+    "valid_mx" (MX records found), "invalid_mx" (no MX records / domain does
+    not exist), or "unverified" (timeout or inconclusive DNS answer).
+    Each domain is looked up at most once per run.
+    """
+    email = (email or "").strip().lower()
+    domain = email.rsplit("@", 1)[-1].strip(".") if "@" in email else ""
+    if not domain or "." not in domain:
+        return "invalid_mx"
+    if domain not in _MX_CACHE:
+        _MX_CACHE[domain] = _lookup_mx(domain)
+    return _MX_CACHE[domain]
 
 
 # ---------------------------------------------------------------------------

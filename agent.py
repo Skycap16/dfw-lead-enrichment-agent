@@ -2,7 +2,8 @@
 
 Reads prospects.csv, scrapes each website (scraper.py), asks Gemini for a
 structured qualification + cold email, runs anti-fluff quality checks
-(plus an optional second-pass Gemini "QA judge"), and writes:
+(plus an optional second-pass Gemini "QA judge"), checks each lead's primary
+email (free DNS MX lookup, or an optional paid verification API), and writes:
   - output/enriched_leads.csv      (all leads, sorted by fit_score)
   - output/new_clients_batch.json  (qualified leads, calculator-ready config)
 
@@ -23,11 +24,13 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
+import requests
 from pydantic import BaseModel, Field
 
 from scraper import (
     EXAMPLE_PROSPECTS_PATH,
     PROSPECTS_PATH,
+    check_email_mx,
     get_active_vertical,
     keyword_pattern,
     load_config,
@@ -50,6 +53,20 @@ RETRYABLE_STATUS_CODES = {429, 500, 503}  # rate limit / transient server overlo
 
 THIN_CONTENT_REASON = "Thin or parked webpage content"
 
+# Tier-2 (optional, paid) email verification APIs. Key + provider come from .env.
+EMAIL_VERIFY_TIMEOUT_SECONDS = 20
+DEFAULT_EMAIL_VERIFY_PROVIDER = "millionverifier"
+EMAIL_VERIFY_PROVIDERS = {
+    "millionverifier": "https://api.millionverifier.com/api/v3/",
+    "zerobounce": "https://api.zerobounce.net/v2/validate",
+}
+# Provider result -> email_status. Anything not listed maps to "unknown".
+MILLIONVERIFIER_STATUS = {"ok": "valid", "catch_all": "catch-all", "invalid": "invalid", "disposable": "invalid"}
+ZEROBOUNCE_STATUS = {
+    "valid": "valid", "catch-all": "catch-all", "invalid": "invalid",
+    "spamtrap": "invalid", "abuse": "invalid", "do_not_mail": "invalid",
+}
+
 # Generic filler that makes cold email read as mass-produced. Matched as whole words/phrases.
 BANNED_PHRASES = (
     "innovative solutions", "impressed by your website", "came across your website",
@@ -67,6 +84,7 @@ CSV_COLUMNS = [
     "company_name", "city", "website_url", "qualified", "fit_score",
     "emails", "phones", "primary_hex", "accent_hex", "qualification_reason",
     "cold_email_subject", "cold_email_body", "qa_status", "qa_note", "lead_status",
+    "email_status", "email_verified",
 ]
 
 
@@ -359,6 +377,8 @@ def base_lead(scraped: dict, template: dict) -> dict:
         "cold_email_body": "",
         "qa_status": "",
         "qa_note": "",
+        "email_status": "",
+        "email_verified": False,
         "outcome": "disqualified",
     }
 
@@ -417,6 +437,69 @@ def run_quality_gate(client: genai.Client, pacer: Pacer, vertical: dict, scraped
         lead["qa_note"] = judge_note
     else:
         lead["qa_note"] = f'Local checks passed (cites "{grounding_detail.strip()}")' if grounding_detail else ""
+    return lead
+
+
+def load_email_verifier(config: dict) -> tuple[str, str] | None:
+    """Return (provider, api_key) when Tier-2 API verification is on, else None (free MX mode)."""
+    if not config.get("verifyEmails", False):
+        return None
+    key = (os.getenv("EMAIL_VERIFY_API_KEY") or "").strip()
+    provider = (os.getenv("EMAIL_VERIFY_PROVIDER") or "").strip().lower() or DEFAULT_EMAIL_VERIFY_PROVIDER
+    if not key:
+        print("[WARN] verifyEmails is on but EMAIL_VERIFY_API_KEY is empty in .env - using the free MX check.")
+        return None
+    if provider not in EMAIL_VERIFY_PROVIDERS:
+        print(f"[WARN] EMAIL_VERIFY_PROVIDER '{provider}' is not supported "
+              f"(use {' or '.join(EMAIL_VERIFY_PROVIDERS)}) - using the free MX check.")
+        return None
+    return provider, key
+
+
+def verify_email_api(email: str, provider: str, api_key: str) -> tuple[str, str]:
+    """Tier-2 check via the provider's REST API. Returns (email_status, error note)."""
+    if provider == "zerobounce":
+        params = {"api_key": api_key, "email": email, "ip_address": ""}
+    else:
+        params = {"api": api_key, "email": email, "timeout": 10}
+    try:
+        resp = requests.get(EMAIL_VERIFY_PROVIDERS[provider], params=params, timeout=EMAIL_VERIFY_TIMEOUT_SECONDS)
+    except requests.exceptions.Timeout:
+        return "unknown", "verification API timed out"
+    except requests.exceptions.RequestException as exc:
+        # Never print the exception text itself: it can contain the request URL with the API key.
+        return "unknown", f"verification API unreachable ({type(exc).__name__})"
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        return "unknown", f"unexpected verification API response (HTTP {resp.status_code})"
+    error = str(data.get("error") or "").strip()
+    if error or not resp.ok:
+        return "unknown", f"verification API error (HTTP {resp.status_code}): {(error or resp.reason)[:120]}"
+    if provider == "zerobounce":
+        return ZEROBOUNCE_STATUS.get(str(data.get("status", "")).lower(), "unknown"), ""
+    return MILLIONVERIFIER_STATUS.get(str(data.get("result", "")).lower(), "unknown"), ""
+
+
+def check_lead_email(lead: dict, verifier: tuple[str, str] | None) -> dict:
+    """Set email_status / email_verified for the lead's primary email.
+
+    Every lead with an email gets the free Tier-1 MX check. When API mode is on,
+    qualified leads whose domain has MX records also get the Tier-2 API check.
+    Catch-all addresses are kept and flagged, never dropped.
+    """
+    if not lead["emails"]:
+        return lead
+    email = lead["emails"][0]
+    status = check_email_mx(email)
+    note = ""
+    if verifier and lead["qualified"] and status != "invalid_mx":  # no MX = undeliverable; save the credit
+        status, note = verify_email_api(email, *verifier)
+    lead["email_status"] = status
+    lead["email_verified"] = status == "valid"
+    print(f"         Email check: {email} -> {status.upper().replace('_', ' ')}" + (f" ({note})" if note else ""))
     return lead
 
 
@@ -506,6 +589,7 @@ def main() -> None:
     api_key = load_api_key()
     vertical_key, vertical, config = load_vertical()
     use_judge = bool(config.get("enableQaJudge", False))
+    verifier = load_email_verifier(config)
     template = vertical.get("demoOutputTemplate", {})
     prospects = load_prospect_rows()
     client = genai.Client(api_key=api_key)
@@ -514,6 +598,7 @@ def main() -> None:
     print(f"Vertical: {vertical.get('displayName', vertical_key)} ({vertical.get('targetRegion', '')})")
     print(f"Model:    {get_model_name()}")
     print(f"QA judge: {'ON (second Gemini pass for qualified leads)' if use_judge else 'OFF'}")
+    print(f"Emails:   {f'API verification ({verifier[0]}) for qualified leads + free MX check' if verifier else 'free DNS MX check'}")
     print(f"Leads:    {len(prospects)}")
     print()
 
@@ -540,7 +625,7 @@ def main() -> None:
             lead["qa_note"] = scraped["error"] or ""
             lead["outcome"] = "thin_content"
             print(f"         Thin content - {scraped['error']}. Skipping AI step.")
-            leads.append(lead)
+            leads.append(check_lead_email(lead, verifier))
             continue
 
         print("         Analyzing with Gemini...")
@@ -554,7 +639,7 @@ def main() -> None:
             print(f"            Reason: {lead['qualification_reason'][:300]}")
         elif lead["qa_status"] == "REVIEW":
             print(f"            QA note: {lead['qa_note'][:300]}")
-        leads.append(lead)
+        leads.append(check_lead_email(lead, verifier))
 
     leads.sort(key=lambda l: l["fit_score"], reverse=True)
     OUTPUT_DIR.mkdir(exist_ok=True)

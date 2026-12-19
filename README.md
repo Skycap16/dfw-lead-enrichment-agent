@@ -1,6 +1,6 @@
 # DFW Lead-Enrichment & Demo-Prep Agent
 
-A config-driven Python + Google Gemini 3.5 Flash pipeline that scrapes local B2B contractor websites, filters out prospects that already use a competitor's tool, extracts brand CSS hex colors and contact details, scores ideal-customer-profile (ICP) fit from 1 to 10, drafts personalized cold outreach under 85 words, and exports multi-tenant JSON configs ready to power branded product demos.
+A config-driven Python + Google Gemini 3.5 Flash pipeline that scrapes local B2B contractor websites, filters out prospects that already use a competitor's tool, extracts brand CSS hex colors and contact details, scores ideal-customer-profile (ICP) fit from 1 to 10, drafts personalized cold outreach under 85 words, verifies contact emails (free DNS MX check or an optional paid API), and exports multi-tenant JSON configs ready to power branded product demos.
 
 It's built for a real go-to-market workflow. You give it a list of Dallas-Fort Worth roofing or foundation contractors, and it returns a ranked lead sheet plus calculator demo configs for every qualified prospect, each with that company's colors, call to action and contact details. Anti-fluff guardrails make sure every drafted email cites something real from the prospect's own website. You can run everything from a double-click Windows launcher or from a local web dashboard.
 
@@ -14,7 +14,7 @@ It's built for a real go-to-market workflow. You give it a list of Dallas-Fort W
   │ company,city,url     │     │ activeVertical → ICP, pitch, │
   │ (local, git-ignored) │     │ keywords, disqualifiers,     │
   └──────────┬───────────┘     │ email limit, demo template,  │
-             │                 │ enableQaJudge                │
+             │                 │ enableQaJudge, verifyEmails  │
              │                 └──────────────┬───────────────┘
              └───────────────┬────────────────┘
                              ▼
@@ -40,6 +40,7 @@ It's built for a real go-to-market workflow. You give it a list of Dallas-Fort W
   │    cited detail must exist on the page and in the email  │
   │  • Optional QA judge (2nd Gemini pass) → PASS / REVIEW   │
   │  • 429/500/503 retry with backoff, 3s pacing             │
+  │  • Email check: free DNS MX (all) / paid API (qualified) │
   └──────────────┬──────────────────────────┬────────────────┘
                  ▼                          ▼
   ┌─────────────────────────────┐ ┌──────────────────────────────┐
@@ -81,6 +82,13 @@ Generic AI outreach gets ignored, so the pipeline enforces specificity at three 
    Any failure marks the lead `qa_status: REVIEW` with the exact reason.
 3. **Optional QA judge (`"enableQaJudge": true`).** A second, temperature-0 structured Gemini call audits each qualified lead's email against the scraped source. It checks that every claim about the prospect is supported and that there's no flattery or filler, and outputs `qa_status` (`PASS` / `REVIEW`) and `qa_note`. It's off by default to save free-tier quota.
 
+### Two-Tier Email Verification (no extra packages)
+Each lead's primary email gets an `email_status` before you send anything:
+- **Tier 1, free (default).** `scraper.check_email_mx()` asks Google's public DNS-over-HTTPS API (`dns.google/resolve`, 5s timeout, via `requests`) whether the email's domain has mail servers. The result is `valid_mx`, `invalid_mx` (no MX records, a "null MX", or the domain doesn't exist) or `unverified` (timeout). Each domain is looked up only once per run.
+- **Tier 2, optional paid API.** Set `"verifyEmails": true` (or flip **Verify emails (API)** in the dashboard) and add `EMAIL_VERIFY_API_KEY` to `.env`. Qualified leads' emails are then checked mailbox-by-mailbox with **MillionVerifier** (default) or **ZeroBounce** (`EMAIL_VERIFY_PROVIDER=zerobounce`). Results map to `valid`, `catch-all`, `invalid` or `unknown`. Domains with no MX records skip the paid call to save credits.
+- `email_verified` is `True` only for an API-confirmed `valid` mailbox. **Catch-all leads are never dropped.** They stay in the output, flagged `catch-all`, so you decide.
+- Without a key, the toggle falls back to the free MX check, and the dashboard says so next to the switch.
+
 ### Strict Structured Outputs & Resilience
 Built on the official `google-genai` SDK (`from google import genai`) with `gemini-3.5-flash`. Pydantic `BaseModel` classes serve as the `response_schema` for both the enrichment call and the QA judge, so responses are typed JSON rather than free text that needs parsing. On top of that:
 - The code re-checks each answer: it clamps the fit score to 1–10 and validates every color as `#RRGGBB`.
@@ -90,10 +98,10 @@ Built on the official `google-genai` SDK (`from google import genai`) with `gemi
 
 ### Local Web Dashboard (`ui.py` + `launch_ui.bat`)
 A responsive single-page dashboard built only on Python's standard library (`http.server`, `json`, `csv`, `threading`, `webbrowser`), so it adds no packages:
-- **Control bar:** switch the active vertical, toggle the QA judge, and see a summary of the active rules.
+- **Control bar:** switch the active vertical, toggle the QA judge and API email verification (with a note showing whether an API key is configured or it's in free MX-only mode), and see a summary of the active rules.
 - **Prospects editor:** edit `prospects.csv` in the browser. Saves are validated, then **Run Enrichment Agent** starts a run with a live progress bar and log.
 - **Results:** summary tiles (Total / Qualified / Disqualified / Thin & unreachable / Emails to review) and a **Download CSV** button.
-- **Lead cards:** fit-score badge, qualified status, QA badge, live brand-color swatches, contacts, the qualification reason, and the drafted email, with **Copy Email** and **Copy Calculator JSON** buttons. Cards are multi-column on desktop and single-column on mobile.
+- **Lead cards:** fit-score badge, qualified status, QA badge, live brand-color swatches, contacts with a color-coded email badge (`VALID`, `VALID MX`, `CATCH-ALL`, `INVALID`), the qualification reason, and the drafted email, with **Copy Email** and **Copy Calculator JSON** buttons. Cards are multi-column on desktop and single-column on mobile.
 - **Security:** binds to `127.0.0.1` only and rejects non-localhost `Host`/`Origin` headers to block DNS rebinding. Write actions need a custom header, so other websites can't trigger them. Scraped text is always inserted as plain text, never HTML, so a webpage can't inject code into the dashboard.
 
 ### Zero-Friction Windows Launchers (`run_agent.bat`, `launch_ui.bat`)
@@ -142,9 +150,12 @@ Optional settings:
 ```
 # .env
 GEMINI_MODEL=gemini-3.5-flash-lite   # override the default gemini-3.5-flash
+EMAIL_VERIFY_API_KEY=your_key        # optional paid email verification
+EMAIL_VERIFY_PROVIDER=millionverifier  # or zerobounce
 
 # vertical_config.json (or the dashboard toggle)
 "enableQaJudge": true                # 2nd-pass grounding audit for qualified leads
+"verifyEmails": true                 # use the email API (needs EMAIL_VERIFY_API_KEY)
 ```
 
 To test the scraper on its own (no API key needed):
@@ -185,12 +196,13 @@ Qualified leads only, keyed by a URL-safe slug and ready to drop into a multi-te
 ```
 
 ### `output/enriched_leads.csv` columns
-`company_name, city, website_url, qualified, fit_score, emails, phones, primary_hex, accent_hex, qualification_reason, cold_email_subject, cold_email_body, qa_status, qa_note, lead_status`
+`company_name, city, website_url, qualified, fit_score, emails, phones, primary_hex, accent_hex, qualification_reason, cold_email_subject, cold_email_body, qa_status, qa_note, lead_status, email_status, email_verified`
 
 All leads appear, sorted by `fit_score` from highest to lowest.
 - **`lead_status`** is one of `qualified`, `disqualified`, `thin_content`, `unreachable` or `error`.
 - **`qa_status`** is `PASS` or `REVIEW`, or empty when the QA judge is off and the local checks passed.
 - **`qa_note`** names the cited detail, or the exact problem to fix.
+- **`email_status`** is `valid_mx`, `invalid_mx` or `unverified` (free MX mode), or `valid`, `catch-all`, `invalid` or `unknown` (API mode). It's empty when no email was found. **`email_verified`** is `True` only for API-confirmed `valid`.
 
 ### Sample run
 On the four DFW roofing contractors in `prospects.example.csv`, three qualified with fit scores of 9–10. The fourth was correctly disqualified (score 3) because it already advertises an instant online estimate. With the QA judge on, each qualified email cited a verifiable page detail, such as a local press award or years in business, and passed the grounding audit.
@@ -203,12 +215,12 @@ On the four DFW roofing contractors in `prospects.example.csv`, three qualified 
 ├── agent.py                 # Gemini structured-output enrichment, anti-fluff gate, QA judge, exports
 ├── scraper.py               # Deterministic HTML/CSS/regex pre-screen + thin-page filter
 ├── ui.py                    # Local web dashboard (standard library only)
-├── vertical_config.json     # Multi-vertical business logic (activeVertical, enableQaJudge)
+├── vertical_config.json     # Multi-vertical business logic (activeVertical, enableQaJudge, verifyEmails)
 ├── run_agent.bat            # Windows double-click batch launcher
 ├── launch_ui.bat            # Windows double-click dashboard launcher
 ├── requirements.txt         # requests, beautifulsoup4, google-genai, python-dotenv
 ├── prospects.example.csv    # Sample input (real prospects.csv is git-ignored)
-├── .env.example             # API key template (real .env is git-ignored)
+├── .env.example             # API key templates (real .env is git-ignored)
 ├── .gitattributes           # Enforces CRLF for .bat files
 └── output/                  # Generated results (git-ignored except .gitkeep)
 ```

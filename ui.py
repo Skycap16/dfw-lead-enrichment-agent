@@ -1,8 +1,8 @@
 """Local web dashboard for the DFW Lead Enrichment Agent.
 
 Standard library only (no new packages): serves a single-page dashboard on
-http://localhost:8080 that can switch the active vertical, toggle the QA judge,
-edit prospects.csv, run agent.py with live progress, and browse results.
+http://localhost:8080 that can switch the active vertical, toggle the QA judge
+and API email verification, edit prospects.csv, run agent.py with live progress, and browse results.
 
 Run:  python ui.py            (opens your browser automatically)
       python ui.py --no-browser --port 8090
@@ -33,6 +33,8 @@ AGENT_PATH = BASE_DIR / "agent.py"
 OUTPUT_DIR = BASE_DIR / "output"
 ENRICHED_CSV_PATH = OUTPUT_DIR / "enriched_leads.csv"
 BATCH_JSON_PATH = OUTPUT_DIR / "new_clients_batch.json"
+ENV_PATH = BASE_DIR / ".env"
+EMAIL_VERIFY_PROVIDERS = ("millionverifier", "zerobounce")
 
 HOST = "127.0.0.1"  # never expose the dashboard to the network
 DEFAULT_PORT = 8080
@@ -63,6 +65,26 @@ def write_json_atomic(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
+def read_env_value(name: str) -> str:
+    """Read one value from .env (stdlib only; the value itself never reaches the browser)."""
+    value = os.environ.get(name, "")
+    if ENV_PATH.exists():
+        for line in ENV_PATH.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            key, sep, val = line.strip().partition("=")
+            if sep and key.strip().removeprefix("export ").strip() == name:
+                value = val.strip().strip("\"'")
+    return value.strip()
+
+
+def email_verify_view() -> dict:
+    provider = read_env_value("EMAIL_VERIFY_PROVIDER").lower() or "millionverifier"
+    return {
+        "keyConfigured": bool(read_env_value("EMAIL_VERIFY_API_KEY")),
+        "provider": provider,
+        "providerSupported": provider in EMAIL_VERIFY_PROVIDERS,
+    }
+
+
 def config_view(config: dict) -> dict:
     verticals = {}
     for key, v in config.get("verticals", {}).items():
@@ -78,6 +100,8 @@ def config_view(config: dict) -> dict:
     return {
         "activeVertical": config.get("activeVertical", ""),
         "enableQaJudge": bool(config.get("enableQaJudge", False)),
+        "verifyEmails": bool(config.get("verifyEmails", False)),
+        "emailVerify": email_verify_view(),
         "verticals": verticals,
     }
 
@@ -94,6 +118,10 @@ def update_config(changes: dict) -> dict:
             if not isinstance(changes["enableQaJudge"], bool):
                 raise ValueError("enableQaJudge must be true or false")
             config["enableQaJudge"] = changes["enableQaJudge"]
+        if "verifyEmails" in changes:
+            if not isinstance(changes["verifyEmails"], bool):
+                raise ValueError("verifyEmails must be true or false")
+            config["verifyEmails"] = changes["verifyEmails"]
         write_json_atomic(CONFIG_PATH, config)
         return config_view(config)
 
@@ -183,6 +211,9 @@ def load_results() -> dict:
                     "qa_status": row.get("qa_status", ""),
                     "qa_note": row.get("qa_note", ""),
                     "lead_status": row.get("lead_status") or _derive_status(row, qualified),
+                    # Older CSVs have no email columns: treat them as not checked.
+                    "email_status": (row.get("email_status") or "").strip().lower(),
+                    "email_verified": (row.get("email_verified") or "").strip().lower() == "true",
                 })
 
     batch: dict = {}
@@ -377,7 +408,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         try:
             data = self._read_json()
             if path == "/api/config":
-                changes = {k: data[k] for k in ("activeVertical", "enableQaJudge") if k in data}
+                changes = {k: data[k] for k in ("activeVertical", "enableQaJudge", "verifyEmails") if k in data}
                 return self._json({"config": update_config(changes)})
             if path == "/api/prospects":
                 if RUNNER.running():
@@ -410,6 +441,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
     --bg: #f5f6f8; --panel: #ffffff; --ink: #14171f; --muted: #5b6372; --line: #e2e5ea;
     --brand: #1e3a8a; --brand-ink: #ffffff; --ok: #15803d; --ok-bg: #dcfce7; --warn: #a16207;
     --warn-bg: #fef3c7; --bad: #b91c1c; --bad-bg: #fee2e2; --idle: #475569; --idle-bg: #e2e8f0;
+    --info: #1d4ed8; --info-bg: #dbeafe;
     --radius: 12px; --shadow: 0 1px 2px rgba(16,24,40,.06), 0 1px 3px rgba(16,24,40,.08);
   }
   @media (prefers-color-scheme: dark) {
@@ -417,6 +449,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
       --bg: #0f1218; --panel: #171b23; --ink: #e8ebf1; --muted: #9aa3b2; --line: #2a303b;
       --brand: #3b5bdb; --ok: #4ade80; --ok-bg: #14321f; --warn: #facc15; --warn-bg: #3a2f0b;
       --bad: #f87171; --bad-bg: #3b1515; --idle: #cbd5e1; --idle-bg: #2a303b;
+      --info: #93c5fd; --info-bg: #172a4d;
       --shadow: 0 1px 2px rgba(0,0,0,.4);
     }
   }
@@ -492,6 +525,11 @@ PAGE_HTML = r"""<!DOCTYPE html>
   .b-warn { background: var(--warn-bg); color: var(--warn); }
   .b-bad { background: var(--bad-bg); color: var(--bad); }
   .b-idle { background: var(--idle-bg); color: var(--idle); }
+  .b-info { background: var(--info-bg); color: var(--info); }
+  .kv .badge { margin-left: 6px; font-size: 10.5px; padding: 1px 6px; vertical-align: 1px; }
+  .toggles { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+  .field .mode { font-size: 11.5px; display: block; line-height: 1.2; }
+  .mode.on { color: var(--ok); } .mode.off { color: var(--warn); }
   .swatches { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); }
   .swatch { display: inline-flex; align-items: center; gap: 6px; }
   .swatch i { width: 18px; height: 18px; border-radius: 5px; border: 1px solid var(--line); display: inline-block; }
@@ -523,10 +561,16 @@ PAGE_HTML = r"""<!DOCTYPE html>
     <label class="field">Vertical
       <select id="vertical" aria-label="Active vertical"></select>
     </label>
+    <div class="toggles">
     <label class="field" title="Runs a second Gemini pass on qualified leads to verify each email is grounded in the scraped page">
       <span class="switch"><input type="checkbox" id="qaJudge" aria-label="QA judge"><span class="slider"></span></span>
-      QA judge (2nd-pass grounding audit)
+      QA judge (grounding audit)
     </label>
+    <label class="field" id="verifyField">
+      <span class="switch"><input type="checkbox" id="verifyEmails" aria-label="Verify emails (API)" aria-describedby="verifyMode"><span class="slider"></span></span>
+      <span>Verify emails (API)<span class="mode" id="verifyMode"></span></span>
+    </label>
+    </div>
   </div>
 </header>
 
@@ -617,6 +661,25 @@ function renderConfig() {
     sel.append(el("option", { value: key, selected: key === cfg.activeVertical }, v.displayName));
   }
   $("#qaJudge").checked = cfg.enableQaJudge;
+  $("#verifyEmails").checked = cfg.verifyEmails;
+  const ev = cfg.emailVerify, mode = $("#verifyMode");
+  const providerName = ev.provider === "zerobounce" ? "ZeroBounce" : ev.provider === "millionverifier" ? "MillionVerifier" : ev.provider;
+  let modeText, modeCls = "";
+  if (!ev.keyConfigured) {
+    modeText = "No API key - free MX-only";
+    if (cfg.verifyEmails) modeCls = "off";
+  } else if (!ev.providerSupported) {
+    modeText = "Unknown provider - free MX-only"; modeCls = "off";
+  } else if (cfg.verifyEmails) {
+    modeText = `${providerName} key set - API on`; modeCls = "on";
+  } else {
+    modeText = `${providerName} key set - free MX-only`;
+  }
+  mode.textContent = modeText; mode.className = "mode " + modeCls;
+  $("#verifyField").title = modeText.replace(" - ", ": ") + ". Off: free DNS MX check on every lead's email. " +
+    "On: qualified leads' emails are also verified with your MillionVerifier or ZeroBounce key " +
+    `(EMAIL_VERIFY_API_KEY in .env${ev.providerSupported ? "" : `; "${ev.provider}" is not supported`}). ` +
+    "Catch-all emails are flagged, never removed.";
   const v = cfg.verticals[cfg.activeVertical] || {};
   const chips = (list) => el("div", { class: "chips" }, (list || []).map((k) => el("span", { class: "chip" }, k)));
   $("#rules").replaceChildren(
@@ -628,6 +691,10 @@ function renderConfig() {
     el("div", {}, el("dt", {}, "Email rules"), el("dd", {},
       `Under ${v.emailWordLimit} words, must cite a detail from their page, no generic filler` +
       (cfg.enableQaJudge ? "; QA judge audits qualified leads" : ""))),
+    el("div", {}, el("dt", {}, "Email verification"), el("dd", {},
+      cfg.verifyEmails && cfg.emailVerify.keyConfigured && cfg.emailVerify.providerSupported
+        ? "Paid API check for qualified leads (after the free DNS MX check)"
+        : "Free DNS MX check (domain can receive mail)")),
   );
 }
 
@@ -694,6 +761,21 @@ const STATUS = {
   thin_content: ["Thin / parked", "b-idle"], unreachable: ["Unreachable", "b-idle"], error: ["AI error", "b-bad"],
 };
 
+const EMAIL_STATUS = {
+  valid: ["Valid", "b-ok", "Mailbox confirmed by the verification API"],
+  valid_mx: ["Valid MX", "b-info", "Domain has mail servers (free DNS check); the mailbox itself is not confirmed"],
+  "catch-all": ["Catch-all", "b-warn", "Domain accepts all addresses, so this mailbox cannot be confirmed - your call"],
+  invalid: ["Invalid", "b-bad", "Verification API says this address will bounce"],
+  invalid_mx: ["Invalid", "b-bad", "Domain has no mail (MX) servers - email will bounce"],
+  unknown: ["Unknown", "b-idle", "Verification API could not decide (or the check failed)"],
+  unverified: ["Unverified", "b-idle", "DNS check timed out - not verified"],
+};
+
+function emailBadge(status) {
+  const s = EMAIL_STATUS[status];
+  return s ? el("span", { class: `badge ${s[1]}`, title: s[2] }, s[0]) : null;
+}
+
 function swatch(label, hex) {
   if (!HEX.test(hex || "")) return null;
   const i = el("i"); i.style.background = hex;
@@ -717,7 +799,11 @@ function card(lead) {
     href ? el("a", { href, target: "_blank", rel: "noopener noreferrer" }, lead.website_url) : lead.website_url);
 
   const contacts = [];
-  if (lead.emails.length) contacts.push(el("div", { class: "kv" }, el("b", {}, "Email: "), lead.emails.join(", ")));
+  if (lead.emails.length) {
+    const [primary, ...rest] = lead.emails;
+    contacts.push(el("div", { class: "kv" }, el("b", {}, "Email: "), primary, emailBadge(lead.email_status),
+      rest.length ? ", " + rest.join(", ") : null));
+  }
   if (lead.phones.length) contacts.push(el("div", { class: "kv" }, el("b", {}, "Phone: "), lead.phones.join(", ")));
 
   const actions = [];
@@ -778,6 +864,7 @@ async function init() {
 
 $("#vertical").addEventListener("change", (e) => saveConfig({ activeVertical: e.target.value }));
 $("#qaJudge").addEventListener("change", (e) => saveConfig({ enableQaJudge: e.target.checked }));
+$("#verifyEmails").addEventListener("change", (e) => saveConfig({ verifyEmails: e.target.checked }));
 $("#prospects").addEventListener("input", () => { state.prospectsDirty = true; });
 $("#saveBtn").addEventListener("click", () => saveProspects(false).catch((e) => toast("Error: " + e.message)));
 $("#runBtn").addEventListener("click", startRun);
